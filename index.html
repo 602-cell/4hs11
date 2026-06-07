@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>최최종임</title>
+    
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.8/wasm/index.min.js" crossorigin="anonymous"></script>
+
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background: #111;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            min-height: 100vh;
+            font-family: sans-serif;
+            color: white;
+        }
+        #container {
+            position: relative;
+            width: 640px;
+            height: 480px;
+            border-radius: 15px;
+            overflow: hidden;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.7);
+            background: #000;
+        }
+        video {
+            display: none; /* 백그라운드에서만 재생 */
+        }
+        canvas {
+            width: 640px;
+            height: 480px;
+            transform: scaleX(-1); /* 거울 모드 좌우 반전 */
+        }
+        #ui {
+            margin-top: 20px;
+            text-align: center;
+        }
+        button {
+            background: #ff4757;
+            color: white;
+            border: none;
+            padding: 14px 28px;
+            font-size: 18px;
+            font-weight: bold;
+            border-radius: 30px;
+            cursor: pointer;
+            box-shadow: 0 4px 15px rgba(255, 71, 87, 0.4);
+            transition: 0.2s;
+        }
+        button:hover { background: #ff6b81; transform: scale(1.05); }
+        button:disabled { background: #555; cursor: not-allowed; box-shadow: none; }
+        #status {
+            margin-top: 15px;
+            font-size: 18px;
+            font-weight: bold;
+            min-height: 25px;
+            color: #ffda79;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="container">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="canvas"></canvas>
+    </div>
+
+    <div id="ui">
+        <button id="startBtn" onclick="startGame()" disabled>로딩 중...</button>
+        <div id="status">카메라 및 AI 엔진을 초기화하는 중입니다...</div>
+    </div>
+
+    <script>
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d');
+        const startBtn = document.getElementById('startBtn');
+        const statusText = document.getElementById('status');
+
+        let faceLandmarker;
+        let gameState = 'IDLE'; 
+        let fixedFeatures = null; 
+        let lastBlinkTime = 0;
+        let lastVideoTime = -1;
+
+        // 눈 깜빡임 민감도 (0.2 ~ 0.25 사이가 적당합니다)
+        const BLINK_THRESHOLD = 0.23; 
+
+        // 이목구비 정밀 랜드마크 인덱스 (실제 픽셀 좌표 매핑용)
+        const FEATURE_INDICES = {
+            leftEye: [33, 160, 158, 133, 153, 144],
+            rightEye: [362, 385, 387, 263, 373, 380],
+            nose: [1, 2, 98, 327, 278],
+            mouth: [78, 308, 13, 14, 87, 317]
+        };
+
+        // 1. MediaPipe 파일 세트 구동 및 카메라 초기화
+        async function initGame() {
+            try {
+                const vision = await FilesetResolver.forVisionTasks(
+                    "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.8/wasm"
+                );
+                
+                faceLandmarker = await FaceLandmarker.createFromOptions(vision, {
+                    baseOptions: {
+                        modelAssetPath: `https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker_with_blendshapes/float16/1/face_landmarker_with_blendshapes.task`,
+                        delegate: "GPU"
+                    },
+                    outputFaceBlendshapes: true,
+                    runningMode: "VIDEO",
+                    numFaces: 1
+                });
+
+                const stream = await navigator.mediaDevices.getUserMedia({ 
+                    video: { width: 640, height: 480 } 
+                });
+                video.srcObject = stream;
+                video.addEventListener('loadeddata', () => {
+                    startBtn.disabled = false;
+                    startBtn.innerText = "게임 시작";
+                    statusText.innerText = "준비 완료! 버튼을 누르면 블러가 시작됩니다.";
+                    requestAnimationFrame(renderLoop);
+                });
+            } catch (err) {
+                console.error(err);
+                statusText.innerText = "오류: 카메라 권한 허용 및 HTTPS 환경이 필요합니다.";
+            }
+        }
+
+        // 2. 눈 깜빡임 비율(EAR) 계산
+        function getEAR(landmarks, indices) {
+            const p = indices.map(i => landmarks[i]);
+            const v1 = Math.hypot((p[1].x - p[5].x) * 640, (p[1].y - p[5].y) * 480);
+            const v2 = Math.hypot((p[2].x - p[4].x) * 640, (p[2].y - p[4].y) * 480);
+            const h = Math.hypot((p[0].x - p[3].x) * 640, (p[0].y - p[3].y) * 480);
+            return (v1 + v2) / (2.0 * h);
+        }
+
+        // 3. 이목구비 영역 크롭용 가로세로 박스 구하기
+        function getBoundingBox(landmarks, indices, paddingX = 22, paddingY = 18) {
+            const xs = indices.map(i => landmarks[i].x * 640);
+            const ys = indices.map(i => landmarks[i].y * 480);
+            const minX = Math.min(...xs) - paddingX;
+            const maxX = Math.max(...xs) + paddingX;
+            const minY = Math.min(...ys) - paddingY;
+            const maxY = Math.max(...ys) + paddingY;
+            return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
+        }
+
+        // 4. 게임 상태 제어
+        function startGame() {
+            gameState = 'PLAYING';
+            fixedFeatures = null;
+            statusText.innerText = "👀 실시간 블러 처리 중! 눈을 깜빡여 이목구비를 맞추세요!";
+            startBtn.innerText = "다시 시작";
+        }
+
+        // 5. 60fps 무한 렌더링 루프
+        function renderLoop() {
+            if (video.currentTime === lastVideoTime) {
+                requestAnimationFrame(renderLoop);
+                return;
+            }
+            lastVideoTime = video.currentTime;
+
+            canvas.width = 640;
+            canvas.height = 480;
+
+            // 바탕에 실시간 원본 비디오 그리기
+            ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+
+            if (faceLandmarker) {
+                const startTimeMs = performance.now();
+                const results = faceLandmarker.detectForVideo(video, startTimeMs);
+
+                if (results.facialLandmarks && results.facialLandmarks.length > 0) {
+                    const landmarks = results.facialLandmarks[0];
+
+                    // 현재 프레임의 실시간 이목구비 위치 계산
+                    const currentBoxes = {
+                        leftEye: getBoundingBox(landmarks, FEATURE_INDICES.leftEye, 18, 14),
+                        rightEye: getBoundingBox(landmarks, FEATURE_INDICES.rightEye, 18, 14),
+                        nose: getBoundingBox(landmarks, FEATURE_INDICES.nose, 22, 16),
+                        mouth: getBoundingBox(landmarks, FEATURE_INDICES.mouth, 25, 18)
+                    };
+
+                    // [PLAYING 단계] 눈 깜빡임 감지
+                    if (gameState === 'PLAYING') {
+                        const leftEAR = getEAR(landmarks, FEATURE_INDICES.leftEye);
+                        const rightEAR = getEAR(landmarks, FEATURE_INDICES.rightEye);
+
+                        if (leftEAR < BLINK_THRESHOLD && rightEAR < BLINK_THRESHOLD) {
+                            const now = Date.now();
+                            if (now - lastBlinkTime > 1000) { 
+                                gameState = 'FIXED';
+                                statusText.innerText = "📸 이목구비 고정! 원본 위치에 맞춰보세요!";
+                                
+                                // 깜빡인 순간의 원본 비디오 픽셀 조각 크롭 및 좌표 고정
+                                fixedFeatures = {};
+                                for (let key in currentBoxes) {
+                                    const box = currentBoxes[key];
+                                    const featCanvas = document.createElement('canvas');
+                                    featCanvas.width = box.w;
+                                    featCanvas.height = box.h;
+                                    const featCtx = featCanvas.getContext('2d');
+                                    featCtx.drawImage(video, box.x, box.y, box.w, box.h, 0, 0, box.w, box.h);
+                                    
+                                    fixedFeatures[key] = { box: { ...box }, img: featCanvas };
+                                }
+                                lastBlinkTime = now;
+                            }
+                        }
+                    }
+
+                    // --- 화면에 실시간/고정 블러 얹기 ---
+                    if (gameState === 'PLAYING') {
+                        // 내 얼굴 움직임을 따라 실시간 원본이 블러되어 쫓아옴
+                        for (let key in currentBoxes) {
+                            applyBlur(video, currentBoxes[key], true);
+                        }
+                    } else if (gameState === 'FIXED' && fixedFeatures) {
+                        // 눈 깜빡였을 때 캡처된 이미지가 그 자리에 블러 처리되어 고정됨
+                        for (let key in fixedFeatures) {
+                            applyBlur(fixedFeatures[key].img, fixedFeatures[key].box, false);
+                        }
+                    }
+                }
+            }
+
+            requestAnimationFrame(renderLoop);
+        }
+
+        // 6. 인스타 느낌의 가우시안 블러 합성 함수
+        function applyBlur(source, box, isRealtime) {
+            ctx.save();
+            // 흐림 강도 14px, 밝기 약간 올려서 인스타 릴스 감성 구현
+            ctx.filter = 'blur(14px) brightness(1.12)';
+            
+            if (isRealtime) {
+                ctx.drawImage(source, box.x, box.y, box.w, box.h, box.x, box.y, box.w, box.h);
+            } else {
+                ctx.drawImage(source, box.x, box.y, box.w, box.h);
+            }
+            ctx.restore();
+        }
+
+        // 실행
+        initGame();
+    </script>
+</body>
+</html>
